@@ -1,8 +1,8 @@
 // Лабораторная работа №3 -- Текстурирование
 // Вариант 11: правильный икосаэдр
 //
-// Базовая часть: одна текстура альбедо, динамический uniform-буфер,
-// загрузка геометрии и изображения в память GPU через staging-буферы.
+// Полная версия: выбор материала, анимированное сэмплирование через
+// push-константы, карты бликов и свечения. Общий динамический uniform-буфер.
 
 #include "application.hpp"
 
@@ -97,23 +97,58 @@ constexpr uint16_t icosahedron_faces[icosahedron_vertex_count] = {
 
 graphics::Buffer vertex_buffer;
 graphics::Buffer uniform_buffer;
-graphics::Texture albedo_texture;
+// Отсутствующие карты привязываются к общей чёрной текстуре, без копирования
+// Vulkan-дескрипторов ресурсов: каждый Texture имеет одного владельца.
+struct Material {
+	const char* name;
+	const char* albedo_path;
+	const char* specular_path;
+	const char* emissive_path;
+	graphics::Texture albedo;
+	graphics::Texture specular;
+	graphics::Texture emissive;
+	VkDescriptorSet descriptor_set = VK_NULL_HANDLE;
+};
 
-// Два экземпляра геометрии используют один набор дескрипторов.
+constexpr uint32_t material_count = 3;
+Material materials[material_count] = {
+	{"Tiles", "textures/tiles.png", "textures/tiles_specular.png", nullptr},
+	{"Lava", "textures/lava.png", "textures/lava_specular.png", "textures/lava_emissive.png"},
+	{"Matte fabric", "textures/fabric.png", nullptr, nullptr},
+};
+graphics::Texture black_texture;
+
+// Только управление эффектом идёт через push-константы. Матрицы и освещение
+// остаются в uniform-буфере. Раскладка совпадает с блоком в object.frag.
+struct SamplingParameters {
+	uint32_t animated;
+	float time;
+	float strength;
+	float emissive_strength;
+};
+static_assert(sizeof(SamplingParameters) == 16);
+float effect_time = 0.0f;
+float effect_speed = 1.0f;
+float effect_strength = 0.65f;
+float emissive_strength = 1.5f;
+bool dark_scene = false;
+
+// Экземпляры геометрии используют общий буфер и набор выбранного материала.
 constexpr uint32_t object_count = 2;
-bool show_second_object = false;
+bool show_second_object = true;
+int object_material[object_count] = {0, 1};
+bool animated_sampling[object_count] = {true, false};
 VkDeviceSize uniform_stride = 0;
 
 VkDescriptorSetLayout vk_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool vk_descriptor_pool = VK_NULL_HANDLE;
-VkDescriptorSet vk_descriptor_set = VK_NULL_HANDLE;
 
 VkPipelineLayout vk_pipeline_layout = VK_NULL_HANDLE;
 VkPipeline vk_pipeline = VK_NULL_HANDLE;
 
 // Камера: позиция в мире и два угла поворота. При нулевых углах она смотрит
-// вдоль -Z, то есть из точки {0, 0, 3} -- в начало координат.
-Vec3 camera_position = {0.0f, 0.0f, 3.0f};
+// вдоль -Z. Начальная позиция выбрана так, чтобы видеть оба экземпляра.
+Vec3 camera_position = {0.5f, 0.0f, 4.5f};
 float camera_yaw = 0.0f;   // поворот вокруг вертикальной оси, градусы
 float camera_pitch = 0.0f; // наклон вверх-вниз, градусы
 float fov_degrees = 60.0f;
@@ -188,6 +223,22 @@ bool createGeometry() {
 	                                          vertex_buffer);
 }
 
+bool createTextures() {
+	if (!graphics::loadTexture("textures/black.png", black_texture, false))
+		return false;
+	for (auto& material : materials) {
+		if (!graphics::loadTexture(material.albedo_path, material.albedo))
+			return false;
+		if (material.specular_path != nullptr &&
+		    !graphics::loadTexture(material.specular_path, material.specular, false))
+			return false;
+		if (material.emissive_path != nullptr &&
+		    !graphics::loadTexture(material.emissive_path, material.emissive))
+			return false;
+	}
+	return true;
+}
+
 // Параметры камеры, света и материала не влезают в push-константы
 // (гарантированы 128 байт), поэтому они передаются через uniform-буфер.
 bool createDescriptors() {
@@ -205,24 +256,25 @@ bool createDescriptors() {
 	}
 
 	// Буфер читают оба шейдера: вершинный -- матрицы, фрагментный -- свет.
-	const VkDescriptorSetLayoutBinding bindings[] = {
-		{
-			.binding = 0,
-			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
-			.descriptorCount = 1,
-			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-		},
-		{
-			.binding = 1,
+	VkDescriptorSetLayoutBinding bindings[4] = {};
+	bindings[0] = {
+		.binding = 0,
+		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+		.descriptorCount = 1,
+		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	};
+	for (uint32_t i = 1; i < 4; ++i) {
+		bindings[i] = {
+			.binding = i,
 			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			.descriptorCount = 1,
 			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
-		},
-	};
+		};
+	}
 
 	const VkDescriptorSetLayoutCreateInfo set_layout = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 2,
+		.bindingCount = 4,
 		.pBindings = bindings,
 	};
 
@@ -233,13 +285,13 @@ bool createDescriptors() {
 	}
 
 	const VkDescriptorPoolSize pool_sizes[] = {
-		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
-		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
+		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, material_count},
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, material_count * 3},
 	};
 
 	const VkDescriptorPoolCreateInfo descriptor_pool = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		.maxSets = 1,
+		.maxSets = material_count,
 		.poolSizeCount = 2,
 		.pPoolSizes = pool_sizes,
 	};
@@ -250,50 +302,55 @@ bool createDescriptors() {
 		return false;
 	}
 
-	const VkDescriptorSetAllocateInfo allocation = {
-		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-		.descriptorPool = vk_descriptor_pool,
-		.descriptorSetCount = 1,
-		.pSetLayouts = &vk_set_layout,
-	};
-
-	if (vkAllocateDescriptorSets(context.device, &allocation, &vk_descriptor_set) != VK_SUCCESS) {
-		std::cerr << "Failed to allocate Vulkan descriptor set\n";
-		return false;
-	}
-
-	// Набор связывается с буфером один раз: сам буфер потом не меняется,
-	// меняется только его содержимое.
 	const VkDescriptorBufferInfo buffer_info = {
 		.buffer = uniform_buffer.handle,
 		.offset = 0,
 		.range = sizeof(Uniforms),
 	};
+	for (auto& material : materials) {
+		const VkDescriptorSetAllocateInfo allocation = {
+			.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+			.descriptorPool = vk_descriptor_pool,
+			.descriptorSetCount = 1,
+			.pSetLayouts = &vk_set_layout,
+		};
+		if (vkAllocateDescriptorSets(context.device, &allocation, &material.descriptor_set) != VK_SUCCESS) {
+			std::cerr << "Failed to allocate material descriptor set\n";
+			return false;
+		}
 
-	const VkDescriptorImageInfo image_info = {
-		.sampler = albedo_texture.sampler,
-		.imageView = albedo_texture.view,
-		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-	};
-	const VkWriteDescriptorSet writes[] = {
-		{
+		const graphics::Texture* textures[] = {
+			&material.albedo,
+			material.specular_path != nullptr ? &material.specular : &black_texture,
+			material.emissive_path != nullptr ? &material.emissive : &black_texture,
+		};
+		VkDescriptorImageInfo image_infos[3] = {};
+		VkWriteDescriptorSet writes[4] = {};
+		writes[0] = {
 			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = vk_descriptor_set,
+			.dstSet = material.descriptor_set,
 			.dstBinding = 0,
 			.descriptorCount = 1,
 			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
 			.pBufferInfo = &buffer_info,
-		},
-		{
-			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-			.dstSet = vk_descriptor_set,
-			.dstBinding = 1,
-			.descriptorCount = 1,
-			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			.pImageInfo = &image_info,
-		},
-	};
-	vkUpdateDescriptorSets(context.device, 2, writes, 0, nullptr);
+		};
+		for (uint32_t i = 0; i < 3; ++i) {
+			image_infos[i] = {
+				.sampler = textures[i]->sampler,
+				.imageView = textures[i]->view,
+				.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+			};
+			writes[i + 1] = {
+				.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+				.dstSet = material.descriptor_set,
+				.dstBinding = i + 1,
+				.descriptorCount = 1,
+				.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				.pImageInfo = &image_infos[i],
+			};
+		}
+		vkUpdateDescriptorSets(context.device, 4, writes, 0, nullptr);
+	}
 
 	return true;
 }
@@ -309,10 +366,17 @@ bool createPipeline() {
 		return false;
 	}
 
+	const VkPushConstantRange push_range = {
+		.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		.offset = 0,
+		.size = sizeof(SamplingParameters),
+	};
 	const VkPipelineLayoutCreateInfo pipeline_layout = {
 		.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
 		.setLayoutCount = 1,
 		.pSetLayouts = &vk_set_layout,
+		.pushConstantRangeCount = 1,
+		.pPushConstantRanges = &push_range,
 	};
 
 	bool ok = vkCreatePipelineLayout(context.device, &pipeline_layout, nullptr,
@@ -506,7 +570,7 @@ Mat4 projectionMatrix() {
 void drawInterface() {
 	// Подписи интерфейса на латинице: шрифт ImGUI по умолчанию не содержит
 	// глифов кириллицы.
-	ImGui::Begin("Lab 3 / variant 11: regular icosahedron");
+	ImGui::Begin("Lab 3 / grade 5 / variant 11");
 
 	ImGui::Text("%.1f FPS", static_cast<double>(ImGui::GetIO().Framerate));
 	ImGui::Text("%u faces, %u vertices with procedural normals",
@@ -530,8 +594,8 @@ void drawInterface() {
 	}
 
 	if (ImGui::Button("Look at the object")) {
-		// Камера отъезжает по +Z и смотрит в начало координат.
-		camera_position = {0.0f, 0.0f, 3.0f};
+		// Возвращаем камеру в положение, из которого видны оба экземпляра.
+		camera_position = {0.5f, 0.0f, 4.5f};
 		camera_yaw = 0.0f;
 		camera_pitch = 0.0f;
 	}
@@ -546,7 +610,26 @@ void drawInterface() {
 	ImGui::SliderFloat("ambient intensity", &ambient_intensity, 0.0f, 1.0f, "%.2f");
 
 	ImGui::SeparatorText("Material");
-	ImGui::Text("Albedo: textures/tiles.png");
+	for (uint32_t i = 0; i < object_count; ++i) {
+		ImGui::PushID(static_cast<int>(i));
+		ImGui::Text("Object %u", i + 1);
+		if (ImGui::BeginCombo("texture", materials[object_material[i]].name)) {
+			for (uint32_t j = 0; j < material_count; ++j) {
+				const bool selected = object_material[i] == static_cast<int>(j);
+				if (ImGui::Selectable(materials[j].name, selected))
+					object_material[i] = static_cast<int>(j);
+				if (selected)
+					ImGui::SetItemDefaultFocus();
+			}
+			ImGui::EndCombo();
+		}
+		ImGui::Checkbox("animated sampling", &animated_sampling[i]);
+		ImGui::PopID();
+	}
+	ImGui::SliderFloat("effect speed", &effect_speed, 0.0f, 3.0f, "%.2f");
+	ImGui::SliderFloat("effect strength", &effect_strength, 0.0f, 1.0f, "%.2f");
+	ImGui::SliderFloat("emission", &emissive_strength, 0.0f, 4.0f, "%.2f");
+	ImGui::Checkbox("lights off (emission only)", &dark_scene);
 	ImGui::ColorEdit3("specular colour", material_specular);
 	ImGui::SliderFloat("shininess", &material_shininess, 1.0f, 256.0f, "%.0f");
 
@@ -573,7 +656,7 @@ void drawInterface() {
 } // namespace
 
 bool initialize() {
-	if (!createGeometry() || !graphics::loadTexture("textures/tiles.png", albedo_texture) ||
+	if (!createGeometry() || !createTextures() ||
 	    !createDescriptors() || !createPipeline()) {
 		shutdown();
 		return false;
@@ -592,7 +675,12 @@ void shutdown() {
 	vkDestroyDescriptorPool(context.device, vk_descriptor_pool, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, vk_set_layout, nullptr);
 
-	graphics::destroyTexture(albedo_texture);
+for (auto& material : materials) {
+		graphics::destroyTexture(material.albedo);
+		graphics::destroyTexture(material.specular);
+		graphics::destroyTexture(material.emissive);
+	}
+	graphics::destroyTexture(black_texture);
 	graphics::destroyBuffer(uniform_buffer);
 	graphics::destroyBuffer(vertex_buffer);
 }
@@ -602,6 +690,7 @@ void update(double time) {
 	previous_time = time;
 
 	drawInterface();
+	effect_time += delta_time * effect_speed;
 
 	if (auto_rotate) {
 		auto_rotate_angle += auto_rotate_speed * delta_time;
@@ -634,8 +723,8 @@ void update(double time) {
 		uniforms[0].ambient[i] = ambient_color[i];
 		uniforms[0].specular[i] = material_specular[i];
 	}
-	uniforms[0].light_color[3] = light_intensity;
-	uniforms[0].ambient[3] = ambient_intensity;
+	uniforms[0].light_color[3] = dark_scene ? 0.0f : light_intensity;
+	uniforms[0].ambient[3] = dark_scene ? 0.0f : ambient_intensity;
 	uniforms[0].specular[3] = material_shininess;
 
 	// Второй экземпляр использует тот же материал, но свою матрицу модели.
@@ -708,7 +797,15 @@ void render(const graphics::internal::FrameData& fd) {
 	for (uint32_t i = 0; i < visible_count; ++i) {
 		const uint32_t dynamic_offset = static_cast<uint32_t>(i * uniform_stride);
 		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline_layout,
-		                        0, 1, &vk_descriptor_set, 1, &dynamic_offset);
+		                        0, 1, &materials[object_material[i]].descriptor_set, 1, &dynamic_offset);
+		const SamplingParameters sampling = {
+			.animated = animated_sampling[i] ? 1u : 0u,
+			.time = effect_time,
+			.strength = effect_strength,
+			.emissive_strength = emissive_strength,
+		};
+		vkCmdPushConstants(cmd, vk_pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+		                   0, sizeof(sampling), &sampling);
 		vkCmdDraw(cmd, icosahedron_vertex_count, 1, 0, 0);
 	}
 

@@ -19,9 +19,8 @@ struct Buffer {
 };
 
 // Allocates a buffer in memory that is visible both to the CPU and the GPU and
-// keeps it permanently mapped. For the small amount of geometry used in this
-// lab it is enough; a staging buffer + vkCmdCopyBuffer into device-local
-// memory would be the faster option for big meshes.
+// keeps it permanently mapped. Used for uniform data and staging uploads;
+// immutable geometry is allocated with createDeviceLocalBuffer.
 bool createHostVisibleBuffer(size_t size, VkBufferUsageFlags usage, Buffer& out_buffer);
 
 // Copies `size` bytes into an already created host visible buffer at `offset`.
@@ -40,7 +39,8 @@ struct Texture {
 	VkSampler sampler = VK_NULL_HANDLE;
 };
 
-bool loadTexture(const char* path, Texture& out_texture);
+// Colour maps use sRGB; specular masks contain linear data.
+bool loadTexture(const char* path, Texture& out_texture, bool srgb = true);
 void destroyTexture(Texture& texture);
 
 // Reads a compiled SPIR-V file (*.spv) and creates a shader module out of it.

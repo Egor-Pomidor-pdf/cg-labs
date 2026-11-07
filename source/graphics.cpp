@@ -161,7 +161,7 @@ bool createDeviceLocalBuffer(const void* data, size_t size, VkBufferUsageFlags u
 	return ok;
 }
 
-bool loadTexture(const char* path, Texture& out_texture) {
+bool loadTexture(const char* path, Texture& out_texture, bool srgb) {
 	auto& context = internal::context;
 	int width = 0, height = 0, channels = 0;
 	stbi_uc* pixels = stbi_load(path, &width, &height, &channels, STBI_rgb_alpha);
@@ -180,7 +180,7 @@ bool loadTexture(const char* path, Texture& out_texture) {
 	const VkImageCreateInfo image_info = {
 		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
 		.imageType = VK_IMAGE_TYPE_2D,
-		.format = VK_FORMAT_R8G8B8A8_SRGB,
+		.format = srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM,
 		.extent = {static_cast<uint32_t>(width), static_cast<uint32_t>(height), 1},
 		.mipLevels = 1,
 		.arrayLayers = 1,
