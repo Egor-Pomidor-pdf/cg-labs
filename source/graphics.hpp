@@ -24,10 +24,24 @@ struct Buffer {
 // memory would be the faster option for big meshes.
 bool createHostVisibleBuffer(size_t size, VkBufferUsageFlags usage, Buffer& out_buffer);
 
-// Copies `size` bytes into an already created host visible buffer.
-void writeBuffer(const Buffer& buffer, const void* data, size_t size);
+// Copies `size` bytes into an already created host visible buffer at `offset`.
+void writeBuffer(const Buffer& buffer, const void* data, size_t size, size_t offset = 0);
 
 void destroyBuffer(Buffer& buffer);
+
+// Uploads immutable geometry through a staging buffer to device-local memory.
+bool createDeviceLocalBuffer(const void* data, size_t size, VkBufferUsageFlags usage,
+                             Buffer& out_buffer);
+
+struct Texture {
+	VkImage image = VK_NULL_HANDLE;
+	VmaAllocation allocation = nullptr;
+	VkImageView view = VK_NULL_HANDLE;
+	VkSampler sampler = VK_NULL_HANDLE;
+};
+
+bool loadTexture(const char* path, Texture& out_texture);
+void destroyTexture(Texture& texture);
 
 // Reads a compiled SPIR-V file (*.spv) and creates a shader module out of it.
 // The path is relative to the working directory, which must be the project root.

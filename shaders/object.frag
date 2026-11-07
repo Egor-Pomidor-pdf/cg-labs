@@ -2,6 +2,7 @@
 
 layout(location = 0) in vec3 in_position;
 layout(location = 1) in vec3 in_normal;
+layout(location = 2) in vec2 in_uv;
 
 layout(set = 0, binding = 0) uniform Uniforms {
 	mat4 model;
@@ -11,9 +12,10 @@ layout(set = 0, binding = 0) uniform Uniforms {
 	vec4 light_direction; // направление НА источник
 	vec4 light_color;     // rgb -- цвет, w -- интенсивность
 	vec4 ambient;         // rgb -- цвет, w -- интенсивность
-	vec4 albedo;
 	vec4 specular;        // rgb -- цвет блика, w -- коэффициент блика
 } u;
+
+layout(set = 0, binding = 1) uniform sampler2D albedo_texture;
 
 layout(location = 0) out vec4 out_color;
 
@@ -40,8 +42,9 @@ void main() {
 
 	const vec3 light = u.light_color.rgb * u.light_color.w;
 
-	const vec3 color = u.ambient.rgb * u.ambient.w * u.albedo.rgb +
-	                   light * (u.albedo.rgb * diffuse + u.specular.rgb * specular);
+	const vec3 albedo = texture(albedo_texture, in_uv).rgb;
+	const vec3 color = u.ambient.rgb * u.ambient.w * albedo +
+	                   light * (albedo * diffuse + u.specular.rgb * specular);
 
 	out_color = vec4(color, 1.0);
 }

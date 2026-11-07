@@ -1,10 +1,8 @@
-// Лабораторная работа №2 -- Камера и освещение
+// Лабораторная работа №3 -- Текстурирование
 // Вариант 11: правильный икосаэдр
 //
-// Базовая часть: фигура из первой лабораторной рисуется относительно камеры,
-// которой можно задать позицию, поворот и угол обзора, и освещается одним
-// направленным источником по модели Блинн-Фонга. Параметры камеры, источника,
-// рассеянного света и материала задаются из интерфейса.
+// Базовая часть: одна текстура альбедо, динамический uniform-буфер,
+// загрузка геометрии и изображения в память GPU через staging-буферы.
 
 #include "application.hpp"
 
@@ -24,10 +22,11 @@ namespace {
 using linalg::Mat4;
 using linalg::Vec3;
 
-// Кроме позиции у вершины задана нормаль -- без неё освещение не посчитать.
+// UV задаются отдельно для каждой грани, как и плоские нормали.
 struct Vertex {
 	Vec3 position;
 	Vec3 normal;
+	float uv[2];
 };
 
 // Внешние данные шейдеров. Все поля выровнены по 16 байт (vec4 вместо vec3),
@@ -40,7 +39,6 @@ struct Uniforms {
 	float light_direction[4]; // направление НА источник
 	float light_color[4];     // rgb -- цвет, w -- интенсивность
 	float ambient[4];         // rgb -- цвет, w -- интенсивность
-	float albedo[4];
 	float specular[4];        // rgb -- цвет блика, w -- коэффициент блика
 };
 
@@ -99,6 +97,12 @@ constexpr uint16_t icosahedron_faces[icosahedron_vertex_count] = {
 
 graphics::Buffer vertex_buffer;
 graphics::Buffer uniform_buffer;
+graphics::Texture albedo_texture;
+
+// Два экземпляра геометрии используют один набор дескрипторов.
+constexpr uint32_t object_count = 2;
+bool show_second_object = false;
+VkDeviceSize uniform_stride = 0;
 
 VkDescriptorSetLayout vk_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool vk_descriptor_pool = VK_NULL_HANDLE;
@@ -128,7 +132,6 @@ float ambient_color[3] = {0.45f, 0.55f, 0.8f};
 float ambient_intensity = 0.15f;
 
 // Материал по модели Блинн-Фонга.
-float material_albedo[3] = {0.75f, 0.3f, 0.22f};
 float material_specular[3] = {1.0f, 1.0f, 1.0f};
 float material_shininess = 48.0f;
 
@@ -143,7 +146,7 @@ float auto_rotate_angle = 0.0f;
 double previous_time = 0.0;
 
 // Данные, посчитанные в update() и записанные в буфер в render().
-Uniforms uniforms;
+Uniforms uniforms[object_count];
 
 // Вершинный буфер строится из таблицы координат и таблицы граней.
 //
@@ -169,7 +172,9 @@ void buildVertices(Vertex (&out_vertices)[icosahedron_vertex_count]) {
 		const Vec3 normal = linalg::normalize(center);
 
 		for (uint32_t i = 0; i < 3; ++i) {
-			out_vertices[face * 3 + i] = {positions[i], normal};
+			// Одинаковая треугольная развёртка каждой грани.
+			constexpr float uv[3][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {0.5f, 0.0f}};
+			out_vertices[face * 3 + i] = {positions[i], normal, {uv[i][0], uv[i][1]}};
 		}
 	}
 }
@@ -178,14 +183,9 @@ bool createGeometry() {
 	Vertex vertices[icosahedron_vertex_count];
 	buildVertices(vertices);
 
-	if (!graphics::createHostVisibleBuffer(sizeof(vertices),
-	                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-	                                       vertex_buffer)) {
-		return false;
-	}
-	graphics::writeBuffer(vertex_buffer, vertices, sizeof(vertices));
-
-	return true;
+	return graphics::createDeviceLocalBuffer(vertices, sizeof(vertices),
+	                                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+	                                          vertex_buffer);
 }
 
 // Параметры камеры, света и материала не влезают в push-константы
@@ -193,24 +193,37 @@ bool createGeometry() {
 bool createDescriptors() {
 	auto& context = graphics::internal::context;
 
-	if (!graphics::createHostVisibleBuffer(sizeof(Uniforms),
+	VkPhysicalDeviceProperties properties;
+	vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+	const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
+	uniform_stride = (sizeof(Uniforms) + alignment - 1) / alignment * alignment;
+
+	if (!graphics::createHostVisibleBuffer(uniform_stride * object_count,
 	                                       VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
 	                                       uniform_buffer)) {
 		return false;
 	}
 
 	// Буфер читают оба шейдера: вершинный -- матрицы, фрагментный -- свет.
-	const VkDescriptorSetLayoutBinding binding = {
-		.binding = 0,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = 1,
-		.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+	const VkDescriptorSetLayoutBinding bindings[] = {
+		{
+			.binding = 0,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
+		{
+			.binding = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.descriptorCount = 1,
+			.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+		},
 	};
 
 	const VkDescriptorSetLayoutCreateInfo set_layout = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-		.bindingCount = 1,
-		.pBindings = &binding,
+		.bindingCount = 2,
+		.pBindings = bindings,
 	};
 
 	if (vkCreateDescriptorSetLayout(context.device, &set_layout, nullptr,
@@ -219,16 +232,16 @@ bool createDescriptors() {
 		return false;
 	}
 
-	const VkDescriptorPoolSize pool_size = {
-		.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.descriptorCount = 1,
+	const VkDescriptorPoolSize pool_sizes[] = {
+		{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1},
+		{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1},
 	};
 
 	const VkDescriptorPoolCreateInfo descriptor_pool = {
 		.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
 		.maxSets = 1,
-		.poolSizeCount = 1,
-		.pPoolSizes = &pool_size,
+		.poolSizeCount = 2,
+		.pPoolSizes = pool_sizes,
 	};
 
 	if (vkCreateDescriptorPool(context.device, &descriptor_pool, nullptr,
@@ -257,16 +270,30 @@ bool createDescriptors() {
 		.range = sizeof(Uniforms),
 	};
 
-	const VkWriteDescriptorSet write = {
-		.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-		.dstSet = vk_descriptor_set,
-		.dstBinding = 0,
-		.descriptorCount = 1,
-		.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		.pBufferInfo = &buffer_info,
+	const VkDescriptorImageInfo image_info = {
+		.sampler = albedo_texture.sampler,
+		.imageView = albedo_texture.view,
+		.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
 	};
-
-	vkUpdateDescriptorSets(context.device, 1, &write, 0, nullptr);
+	const VkWriteDescriptorSet writes[] = {
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = vk_descriptor_set,
+			.dstBinding = 0,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+			.pBufferInfo = &buffer_info,
+		},
+		{
+			.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+			.dstSet = vk_descriptor_set,
+			.dstBinding = 1,
+			.descriptorCount = 1,
+			.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+			.pImageInfo = &image_info,
+		},
+	};
+	vkUpdateDescriptorSets(context.device, 2, writes, 0, nullptr);
 
 	return true;
 }
@@ -306,7 +333,7 @@ bool createPipeline() {
 			},
 		};
 
-		// Как читать вершинный буфер: одна привязка, два атрибута.
+		// Как читать вершинный буфер: одна привязка, три атрибута.
 		const VkVertexInputBindingDescription vertex_binding = {
 			.binding = 0,
 			.stride = sizeof(Vertex),
@@ -326,13 +353,19 @@ bool createPipeline() {
 				.format = VK_FORMAT_R32G32B32_SFLOAT,
 				.offset = offsetof(Vertex, normal),
 			},
+			{
+				.location = 2,
+				.binding = 0,
+				.format = VK_FORMAT_R32G32_SFLOAT,
+				.offset = offsetof(Vertex, uv),
+			},
 		};
 
 		const VkPipelineVertexInputStateCreateInfo vertex_input = {
 			.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
 			.vertexBindingDescriptionCount = 1,
 			.pVertexBindingDescriptions = &vertex_binding,
-			.vertexAttributeDescriptionCount = 2,
+			.vertexAttributeDescriptionCount = 3,
 			.pVertexAttributeDescriptions = vertex_attributes,
 		};
 
@@ -473,7 +506,7 @@ Mat4 projectionMatrix() {
 void drawInterface() {
 	// Подписи интерфейса на латинице: шрифт ImGUI по умолчанию не содержит
 	// глифов кириллицы.
-	ImGui::Begin("Lab 2 / variant 11: regular icosahedron");
+	ImGui::Begin("Lab 3 / variant 11: regular icosahedron");
 
 	ImGui::Text("%.1f FPS", static_cast<double>(ImGui::GetIO().Framerate));
 	ImGui::Text("%u faces, %u vertices with procedural normals",
@@ -513,11 +546,12 @@ void drawInterface() {
 	ImGui::SliderFloat("ambient intensity", &ambient_intensity, 0.0f, 1.0f, "%.2f");
 
 	ImGui::SeparatorText("Material");
-	ImGui::ColorEdit3("albedo", material_albedo);
+	ImGui::Text("Albedo: textures/tiles.png");
 	ImGui::ColorEdit3("specular colour", material_specular);
 	ImGui::SliderFloat("shininess", &material_shininess, 1.0f, 256.0f, "%.0f");
 
 	ImGui::SeparatorText("Object");
+	ImGui::Checkbox("second icosahedron", &show_second_object);
 	ImGui::SliderFloat3("translation", &object_position.x, -3.0f, 3.0f, "%.2f");
 	ImGui::SliderFloat3("rotation", &object_rotation.x, -180.0f, 180.0f, "%.0f deg");
 	ImGui::SliderFloat3("scale", &object_scale.x, 0.1f, 3.0f, "%.2f");
@@ -539,11 +573,12 @@ void drawInterface() {
 } // namespace
 
 bool initialize() {
-	if (!createGeometry() || !createDescriptors()) {
+	if (!createGeometry() || !graphics::loadTexture("textures/tiles.png", albedo_texture) ||
+	    !createDescriptors() || !createPipeline()) {
+		shutdown();
 		return false;
 	}
-
-	return createPipeline();
+	return true;
 }
 
 void shutdown() {
@@ -557,6 +592,7 @@ void shutdown() {
 	vkDestroyDescriptorPool(context.device, vk_descriptor_pool, nullptr);
 	vkDestroyDescriptorSetLayout(context.device, vk_set_layout, nullptr);
 
+	graphics::destroyTexture(albedo_texture);
 	graphics::destroyBuffer(uniform_buffer);
 	graphics::destroyBuffer(vertex_buffer);
 }
@@ -576,33 +612,37 @@ void update(double time) {
 
 	const Mat4 model = modelMatrix();
 
-	uniforms.model = model;
-	uniforms.view_projection = projectionMatrix() * viewMatrix();
-	uniforms.normal_matrix = linalg::normalMatrix(model);
+	uniforms[0].model = model;
+	uniforms[0].view_projection = projectionMatrix() * viewMatrix();
+	uniforms[0].normal_matrix = linalg::normalMatrix(model);
 
 	// Позиция камеры нужна фрагментному шейдеру: от неё считается направление
 	// на наблюдателя, без которого не посчитать блик.
-	uniforms.camera_position[0] = camera_position.x;
-	uniforms.camera_position[1] = camera_position.y;
-	uniforms.camera_position[2] = camera_position.z;
-	uniforms.camera_position[3] = 1.0f;
+	uniforms[0].camera_position[0] = camera_position.x;
+	uniforms[0].camera_position[1] = camera_position.y;
+	uniforms[0].camera_position[2] = camera_position.z;
+	uniforms[0].camera_position[3] = 1.0f;
 
 	const Vec3 direction = linalg::normalize(light_direction);
-	uniforms.light_direction[0] = direction.x;
-	uniforms.light_direction[1] = direction.y;
-	uniforms.light_direction[2] = direction.z;
-	uniforms.light_direction[3] = 0.0f;
+	uniforms[0].light_direction[0] = direction.x;
+	uniforms[0].light_direction[1] = direction.y;
+	uniforms[0].light_direction[2] = direction.z;
+	uniforms[0].light_direction[3] = 0.0f;
 
 	for (int i = 0; i < 3; ++i) {
-		uniforms.light_color[i] = light_color[i];
-		uniforms.ambient[i] = ambient_color[i];
-		uniforms.albedo[i] = material_albedo[i];
-		uniforms.specular[i] = material_specular[i];
+		uniforms[0].light_color[i] = light_color[i];
+		uniforms[0].ambient[i] = ambient_color[i];
+		uniforms[0].specular[i] = material_specular[i];
 	}
-	uniforms.light_color[3] = light_intensity;
-	uniforms.ambient[3] = ambient_intensity;
-	uniforms.albedo[3] = 1.0f;
-	uniforms.specular[3] = material_shininess;
+	uniforms[0].light_color[3] = light_intensity;
+	uniforms[0].ambient[3] = ambient_intensity;
+	uniforms[0].specular[3] = material_shininess;
+
+	// Второй экземпляр использует тот же материал, но свою матрицу модели.
+	uniforms[1] = uniforms[0];
+	uniforms[1].model = linalg::translation({1.5f, 0.0f, 0.0f}) * model *
+	                    linalg::scaling({0.5f, 0.5f, 0.5f});
+	uniforms[1].normal_matrix = linalg::normalMatrix(uniforms[1].model);
 }
 
 void render(const graphics::internal::FrameData& fd) {
@@ -621,7 +661,9 @@ void render(const graphics::internal::FrameData& fd) {
 	// Данные кадра пишутся здесь, а не в update(): к этому моменту
 	// graphics::internal::prepare() уже дождался, пока видеокарта закончит
 	// предыдущий кадр, поэтому буфер можно безопасно перезаписывать.
-	graphics::writeBuffer(uniform_buffer, &uniforms, sizeof(uniforms));
+	for (uint32_t i = 0; i < object_count; ++i) {
+		graphics::writeBuffer(uniform_buffer, &uniforms[i], sizeof(Uniforms), i * uniform_stride);
+	}
 
 	// 2. The values used to clear the color and depth images
 	const VkClearValue clear_values[] = {
@@ -659,13 +701,16 @@ void render(const graphics::internal::FrameData& fd) {
 	};
 	vkCmdSetScissor(cmd, 0, 1, &scissor);
 
-	vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline_layout,
-	                        0, 1, &vk_descriptor_set, 0, nullptr);
-
 	const VkDeviceSize vertex_buffer_offset = 0;
 	vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer.handle, &vertex_buffer_offset);
 
-	vkCmdDraw(cmd, icosahedron_vertex_count, 1, 0, 0);
+	const uint32_t visible_count = show_second_object ? object_count : 1;
+	for (uint32_t i = 0; i < visible_count; ++i) {
+		const uint32_t dynamic_offset = static_cast<uint32_t>(i * uniform_stride);
+		vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, vk_pipeline_layout,
+		                        0, 1, &vk_descriptor_set, 1, &dynamic_offset);
+		vkCmdDraw(cmd, icosahedron_vertex_count, 1, 0, 0);
+	}
 
 	// 5. Finish
 	vkCmdEndRenderPass(cmd);
